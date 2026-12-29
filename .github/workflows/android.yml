@@ -40,34 +40,57 @@ jobs:
         with:
           gradle-version: '9.5.0'
 
-      - name: Verify and extract uploaded source ZIP
+      - name: Find and extract source project ZIP
         id: extract
         shell: bash
         run: |
           set -euo pipefail
-          archive="PD2507_RootLab_v0.1_phone_ready.zip"
 
-          if [[ ! -f "$archive" ]]; then
-            echo "::error::Missing $archive in the repository root."
-            echo "Upload the complete source ZIP to the repository root."
+          direct_zip="PD2507_RootLab_v0.1_phone_ready.zip"
+          starter_zip="PD2507_RootLab_GitHub_Starter.zip"
+          source_zip=""
+
+          if [[ -f "$direct_zip" ]]; then
+            echo "Found direct source ZIP: $direct_zip"
+            source_zip="$direct_zip"
+          elif [[ -f "$starter_zip" ]]; then
+            echo "Found Starter ZIP: $starter_zip"
+            mkdir -p starter-extracted
+            unzip -q "$starter_zip" -d starter-extracted
+
+            source_zip="$(find starter-extracted -type f \
+              -name "$direct_zip" -print -quit)"
+
+            if [[ -z "$source_zip" ]]; then
+              echo "::error::The Starter ZIP does not contain $direct_zip."
+              find starter-extracted -maxdepth 4 -type f -print || true
+              exit 1
+            fi
+            echo "Found nested source ZIP: $source_zip"
+          else
+            echo "::error::Neither $direct_zip nor $starter_zip exists in the repository root."
+            echo "Upload the complete PD2507_RootLab_GitHub_Starter.zip to the repository root."
             exit 1
           fi
 
           echo "Source ZIP SHA-256:"
-          sha256sum "$archive"
+          sha256sum "$source_zip"
 
           mkdir -p extracted
-          unzip -q "$archive" -d extracted
+          unzip -q "$source_zip" -d extracted
 
-          settings_file="$(find extracted -type f -name settings.gradle.kts -print -quit)"
+          settings_file="$(find extracted -type f \
+            -name settings.gradle.kts -print -quit)"
+
           if [[ -z "$settings_file" ]]; then
-            echo "::error::settings.gradle.kts was not found inside the source ZIP."
+            echo "::error::settings.gradle.kts was not found in the source project."
+            find extracted -maxdepth 5 -type f -print || true
             exit 1
           fi
 
           project_dir="$(dirname "$settings_file")"
           echo "project_dir=$project_dir" >> "$GITHUB_OUTPUT"
-          echo "Extracted project: $project_dir"
+          echo "Android project directory: $project_dir"
 
       - name: Print build tool versions
         run: |
@@ -143,17 +166,19 @@ jobs:
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           script: |
-            set -e
-            trap 'adb logcat -d > emulator-logcat.txt 2>/dev/null || true' EXIT
+            set -euo pipefail
             adb install -r app-artifact/app-debug.apk
             adb logcat -c
             adb shell am force-stop com.rootlab.pd2507
             adb shell am start -W -n com.rootlab.pd2507/.MainActivity
             sleep 5
+
             if adb logcat -d -s AndroidRuntime:E | grep -q "FATAL EXCEPTION"; then
               echo "Fatal Android runtime exception detected."
+              adb logcat -d -s AndroidRuntime:E
               exit 1
             fi
+
             app_pid="$(adb shell pidof com.rootlab.pd2507 | tr -d '\r')"
             if [[ -z "$app_pid" ]]; then
               echo "App process is not running after launch."
@@ -161,11 +186,22 @@ jobs:
             fi
             echo "Smoke test passed. App process: $app_pid"
 
-      - name: Upload emulator log
+      - name: Save emulator test result
+        if: always()
+        run: |
+          mkdir -p emulator-report
+          {
+            echo "Android API: 36"
+            echo "Package: com.rootlab.pd2507"
+            echo "Test: install and launch smoke test"
+            echo "This checks app launch only, not physical-device kernel compatibility."
+          } > emulator-report/emulator-test-info.txt
+
+      - name: Upload emulator test report
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: pd2507-rootlab-emulator-log
-          path: emulator-logcat.txt
+          name: pd2507-rootlab-emulator-report
+          path: emulator-report/
           if-no-files-found: ignore
           retention-days: 7
