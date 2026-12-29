@@ -1,4 +1,4 @@
-name: PD2507 Selective Firmware Partition Extractor
+name: PD2507 Selective Firmware Partition Extractor (Fixed)
 
 on:
   workflow_dispatch:
@@ -12,7 +12,7 @@ concurrency:
 
 jobs:
   extract-selected-partitions:
-    name: Read Vivo OTA by HTTP Range and extract selected images
+    name: Inspect OTA and extract selected stock images
     runs-on: ubuntu-latest
     timeout-minutes: 60
 
@@ -20,12 +20,15 @@ jobs:
       - name: Checkout RootLab repository
         uses: actions/checkout@v4
 
+      - name: Prepare report folders
+        run: mkdir -p firmware-report extracted-images
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Verify Vivo CDN really honours a one-byte Range request
+      - name: Verify Vivo CDN Range support (one byte only)
         env:
           FIRMWARE_URL: https://sysupdxdl.vivo.com.cn/upgrade/oem/files/20261106234024c31f99abf49cf9413b9f09a4f0db4272.zip
         run: |
@@ -42,28 +45,22 @@ jobs:
                   "User-Agent": "PD2507-RootLab-Range-Preflight/1.0",
               },
           )
-          response = urllib.request.urlopen(req, timeout=30)
-          try:
-              status = response.status
+          with urllib.request.urlopen(req, timeout=30) as response:
               content_range = response.headers.get("Content-Range", "")
-              if status != 206:
+              if response.status != 206:
                   raise SystemExit(
-                      f"STOP: expected HTTP 206 for one-byte range; got HTTP {status}. "
-                      "Response closed without reading the body; full firmware was not downloaded."
+                      f"STOP: expected HTTP 206, received HTTP {response.status}. "
+                      "Full-file fallback is disabled."
                   )
               if not content_range.startswith("bytes 0-0/"):
                   raise SystemExit(f"STOP: unexpected Content-Range: {content_range!r}")
-              body = response.read(2)
-              if len(body) != 1:
-                  raise SystemExit(
-                      f"STOP: expected exactly 1 byte, received {len(body)} bytes."
-                  )
-              print(f"Range preflight passed: HTTP {status}, {content_range}, 1 byte.")
-          finally:
-              response.close()
+              data = response.read(2)
+              if len(data) != 1:
+                  raise SystemExit(f"STOP: expected 1 byte, received {len(data)}.")
+              print(f"Range preflight passed: HTTP 206, {content_range}, 1 byte.")
           PY
 
-      - name: Checkout reviewed payload extractor at fixed commit
+      - name: Checkout pinned payload extractor source
         uses: actions/checkout@v4
         with:
           repository: manojanasuri16/android-payload-dumper
@@ -71,71 +68,105 @@ jobs:
           path: payload-tool
           persist-credentials: false
 
-      - name: Harden HTTP Range reads to reject full-file responses
+      - name: Patch HTTP range reader using Python AST
+        working-directory: payload-tool
         run: |
           python - <<'PY'
+          import ast
+          import textwrap
           from pathlib import Path
 
-          path = Path("payload-tool/src/payload_dumper/source.py")
-          text = path.read_text(encoding="utf-8")
+          path = Path("src/payload_dumper/source.py")
+          original = path.read_text(encoding="utf-8")
+          tree = ast.parse(original)
 
-          old_headers = 'headers={"User-Agent": "android-payload-dumper"},'
-          new_headers = (
-              'headers={"User-Agent": "PD2507-RootLab", '
-              '"Accept-Encoding": "identity"},'
+          http_source = next(
+              (n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "HttpSource"),
+              None,
           )
-          if old_headers not in text:
-              raise SystemExit("Could not find expected HTTP client headers; stopping.")
-          text = text.replace(old_headers, new_headers, 1)
+          if http_source is None:
+              raise SystemExit("HttpSource class not found; refusing an unknown source layout.")
 
-          old_read = '''        r = self._client.get(self._url, headers={"Range": f"bytes={offset}-{end}"})
-          if r.status_code not in (200, 206):
-              raise SourceError(
-                  f"HTTP {r.status_code} fetching bytes={offset}-{end} from {self._url}"
-              )
-          return r.content
-          '''
-          new_read = '''        with self._client.stream(
-              "GET",
-              self._url,
-              headers={"Range": f"bytes={offset}-{end}", "Accept-Encoding": "identity"},
-          ) as r:
-              if r.status_code != 206:
-                  raise SourceError(
-                      f"Refusing non-206 response HTTP {r.status_code} for "
-                      f"bytes={offset}-{end}; full-file fallback is disabled."
-                  )
-              expected_prefix = f"bytes {offset}-{end}/"
-              content_range = r.headers.get("content-range", "")
-              if not content_range.startswith(expected_prefix):
-                  raise SourceError(
-                      f"Unexpected Content-Range {content_range!r}; "
-                      f"expected prefix {expected_prefix!r}"
-                  )
-              chunks = []
-              received = 0
-              for chunk in r.iter_bytes():
-                  received += len(chunk)
-                  if received > length:
-                      raise SourceError(
-                          f"Range response exceeded requested length {length}; aborting."
-                      )
-                  chunks.append(chunk)
-              data = b"".join(chunks)
-              if len(data) != length:
-                  raise SourceError(
-                      f"Short range response: expected {length} bytes, got {len(data)}."
-                  )
-              return data
-          '''
-          if old_read not in text:
-              raise SystemExit("Could not find expected read_at implementation; stopping.")
-          text = text.replace(old_read, new_read, 1)
-          path.write_text(text, encoding="utf-8")
-          print("Patched HTTP reads: only exact HTTP 206 ranges are accepted.")
+          method = next(
+              (n for n in http_source.body if isinstance(n, ast.FunctionDef) and n.name == "read_at"),
+              None,
+          )
+          if method is None:
+              raise SystemExit("HttpSource.read_at not found; refusing an unknown source layout.")
+
+          replacement = textwrap.dedent('''
+              def read_at(self, offset: int, length: int) -> bytes:
+                  if length <= 0:
+                      return b""
+                  end = offset + length - 1
+                  with self._client.stream(
+                      "GET",
+                      self._url,
+                      headers={
+                          "Range": f"bytes={offset}-{end}",
+                          "Accept-Encoding": "identity",
+                      },
+                  ) as response:
+                      if response.status_code != 206:
+                          raise SourceError(
+                              f"Refusing HTTP {response.status_code} for range "
+                              f"bytes={offset}-{end}; full-file fallback is disabled."
+                          )
+                      expected = f"bytes {offset}-{end}/"
+                      content_range = response.headers.get("content-range", "")
+                      if not content_range.startswith(expected):
+                          raise SourceError(
+                              f"Unexpected Content-Range {content_range!r}; "
+                              f"expected prefix {expected!r}"
+                          )
+                      chunks = []
+                      received = 0
+                      for chunk in response.iter_bytes():
+                          received += len(chunk)
+                          if received > length:
+                              raise SourceError(
+                                  f"Range response exceeded requested {length} bytes."
+                              )
+                          chunks.append(chunk)
+                      data = b"".join(chunks)
+                      if len(data) != length:
+                          raise SourceError(
+                              f"Short range response: expected {length}, got {len(data)} bytes."
+                          )
+                      return data
+          ''').strip("\n")
+          replacement_lines = textwrap.indent(replacement, "    ").splitlines()
+
+          lines = original.splitlines()
+          lines[method.lineno - 1:method.end_lineno] = replacement_lines
+          patched = "\n".join(lines) + "\n"
+
+          # Keep HTTP requests uncompressed, including the constructor's range probe.
+          patched = patched.replace(
+              'headers={"User-Agent": "android-payload-dumper"},',
+              'headers={"User-Agent": "PD2507-RootLab", "Accept-Encoding": "identity"},',
+              1,
+          )
+          patched = patched.replace(
+              'headers={"Range": "bytes=0-0"}',
+              'headers={"Range": "bytes=0-0", "Accept-Encoding": "identity"}',
+              1,
+          )
+          patched = patched.replace(
+              'headers={"Range": "bytes=0-3"}',
+              'headers={"Range": "bytes=0-3", "Accept-Encoding": "identity"}',
+              1,
+          )
+
+          # Verify the edited file is valid Python and the strict HTTP check exists.
+          ast.parse(patched)
+          if "response.status_code != 206" not in patched or "full-file fallback is disabled" not in patched:
+              raise SystemExit("Strict HTTP Range validation did not apply.")
+          path.write_text(patched, encoding="utf-8")
+          print("AST patch applied and Python syntax verified.")
           PY
 
-      - name: Install pinned extractor source
+      - name: Install pinned extractor
         working-directory: payload-tool
         run: |
           python -m pip install --upgrade pip
@@ -143,7 +174,7 @@ jobs:
           payload-dumper --version
           git rev-parse HEAD
 
-      - name: Read payload manifest and list partitions (no full OTA download)
+      - name: Read OTA payload manifest without downloading full firmware
         env:
           FIRMWARE_URL: https://sysupdxdl.vivo.com.cn/upgrade/oem/files/20261106234024c31f99abf49cf9413b9f09a4f0db4272.zip
         run: |
@@ -152,7 +183,7 @@ jobs:
           payload-dumper "$FIRMWARE_URL" --list --json > firmware-report/partitions.json
           cat firmware-report/partitions.json
 
-      - name: Select only boot-related partitions
+      - name: Select boot-related partitions and apply size limit
         id: plan
         run: |
           python - <<'PY'
@@ -163,14 +194,9 @@ jobs:
           report_dir = Path("firmware-report")
           data = json.loads((report_dir / "partitions.json").read_text())
           partitions = data.get("partitions", [])
-
           preferred = [
-              "boot",
-              "init_boot",
-              "vendor_boot",
-              "vendor_kernel_boot",
-              "dtbo",
-              "vbmeta",
+              "boot", "init_boot", "vendor_boot",
+              "vendor_kernel_boot", "dtbo", "vbmeta",
           ]
           supported = {"REPLACE", "REPLACE_BZ", "REPLACE_XZ", "ZERO", "DISCARD"}
           by_name = {p.get("name", "").lower(): p for p in partitions}
@@ -183,17 +209,17 @@ jobs:
               "",
               "Selected boot-related partitions:",
           ]
+          can_extract = "boot" in by_name and bool(selected)
+          total_size = 0
 
           if "boot" not in by_name:
-              lines.append("STOP: boot partition was not present in the manifest.")
-              can_extract = False
-          else:
-              can_extract = True
+              lines.append("STOP: boot partition is missing from the manifest.")
 
           for name in selected:
               part = by_name[name]
               types = set(part.get("types", []))
               size = int(part.get("size", 0))
+              total_size += size
               lines.append(
                   f"- {name}: size={size:,} bytes; operations={part.get('operations')}; "
                   f"types={', '.join(sorted(types))}"
@@ -202,23 +228,27 @@ jobs:
               if unsupported:
                   can_extract = False
                   lines.append(
-                      f"  STOP for {name}: unsupported/delta operation types: "
+                      f"  STOP: unsupported/delta operation types: "
                       f"{', '.join(sorted(unsupported))}"
                   )
 
-          if not selected:
-              lines.append("STOP: no requested boot-related partitions were found.")
+          max_total = 768 * 1024 * 1024
+          lines.append(f"Total selected uncompressed image size: {total_size:,} bytes")
+          lines.append(f"Safety ceiling: {max_total:,} bytes")
+          if total_size > max_total:
               can_extract = False
+              lines.append("STOP: selected images exceed the 768 MiB safety ceiling.")
+          if not selected:
+              lines.append("STOP: no requested boot-related partitions found.")
 
           (report_dir / "selection.txt").write_text("\n".join(lines) + "\n")
           print("\n".join(lines))
-
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
               output.write(f"can_extract={'true' if can_extract else 'false'}\n")
               output.write(f"selected={' '.join(selected)}\n")
           PY
 
-      - name: Extract only selected partitions over HTTP Range
+      - name: Extract only selected partitions through HTTP Range
         if: steps.plan.outputs.can_extract == 'true'
         env:
           FIRMWARE_URL: https://sysupdxdl.vivo.com.cn/upgrade/oem/files/20261106234024c31f99abf49cf9413b9f09a4f0db4272.zip
@@ -226,41 +256,39 @@ jobs:
         run: |
           set -euo pipefail
           read -r -a partitions <<< "$SELECTED_PARTITIONS"
-          if [[ "${#partitions[@]}" -eq 0 ]]; then
-            echo "::error::No selected partitions."
-            exit 1
-          fi
           payload-dumper "$FIRMWARE_URL" \
             --partitions "${partitions[@]}" \
             --output extracted-images \
             --workers 2
 
-      - name: Write image checksums and extraction summary
+      - name: Write report and image checksums
         if: always()
         run: |
           set -euo pipefail
+          mkdir -p firmware-report extracted-images
           {
             echo "Firmware: PD2507_A_16.1.17.2.W10.V000L1"
             echo "Source host: sysupdxdl.vivo.com.cn"
-            echo "Extraction method: HTTP byte ranges"
+            echo "Method: HTTP byte ranges; exact HTTP 206 required"
             echo "Full firmware ZIP downloaded: no"
-            echo "Extractor: android-payload-dumper at pinned commit 2e3d75059ac15c9cff7d36fb5b6ad7f40700f2fb"
-            echo "Safety patch: non-206 responses are rejected; full-file fallback disabled"
+            echo "Full-file fallback: disabled"
+            echo "Extractor source: manojanasuri16/android-payload-dumper"
+            echo "Extractor commit: 2e3d75059ac15c9cff7d36fb5b6ad7f40700f2fb"
           } > firmware-report/extraction-summary.txt
 
           if compgen -G "extracted-images/*.img" > /dev/null; then
             sha256sum extracted-images/*.img > firmware-report/images-sha256.txt
             ls -lh extracted-images >> firmware-report/extraction-summary.txt
           else
-            echo "No partition images extracted. Review partitions.json and selection.txt." \
+            echo "No images extracted. Review the manifest and selection report." \
               >> firmware-report/extraction-summary.txt
           fi
 
-      - name: Upload partition images and reports
+      - name: Upload images and diagnostic reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: pd2507-selected-stock-images
+          name: pd2507-selected-stock-images-fixed
           path: |
             extracted-images/*.img
             firmware-report/*
