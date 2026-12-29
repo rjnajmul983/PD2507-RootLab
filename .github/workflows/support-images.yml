@@ -1,0 +1,159 @@
+name: PD2507 Extract and Verify Boot Support Partitions
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pd2507-boot-support-partitions
+  cancel-in-progress: true
+
+jobs:
+  extract-support-partitions:
+    name: Extract init_boot vendor_boot and AVB metadata
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout RootLab repository
+        uses: actions/checkout@v4
+
+      - name: Create report folders
+        run: mkdir -p firmware-report extracted-images
+
+      - name: Checkout pinned Rust payload extractor
+        uses: actions/checkout@v4
+        with:
+          repository: YuKongA/payload_extract_rs
+          ref: f09be1d93f2ee567eb3f98a6c52eb0c7d4d6f806
+          path: payload-extract-rs
+          persist-credentials: false
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config liblzma-dev xz-utils
+
+      - name: Set up stable Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: payload-extract-rs
+
+      - name: Verify Vivo CDN Range support
+        env:
+          FIRMWARE_URL: https://sysupdxdl.vivo.com.cn/upgrade/oem/files/20261106234024c31f99abf49cf9413b9f09a4f0db4272.zip
+        run: |
+          python3 - <<'PY' | tee firmware-report/range-preflight.txt
+          import os
+          import urllib.request
+
+          request = urllib.request.Request(
+              os.environ["FIRMWARE_URL"],
+              headers={
+                  "Range": "bytes=0-0",
+                  "Accept-Encoding": "identity",
+                  "User-Agent": "PD2507-RootLab/1.0",
+              },
+          )
+          with urllib.request.urlopen(request, timeout=30) as response:
+              content_range = response.headers.get("Content-Range", "")
+              if response.status != 206 or not content_range.startswith("bytes 0-0/"):
+                  raise SystemExit(
+                      f"STOP: HTTP Range failed: {response.status}, {content_range!r}. "
+                      "Full-file fallback is disabled."
+                  )
+              if len(response.read(2)) != 1:
+                  raise SystemExit("STOP: unexpected one-byte response length.")
+              print(f"PASS: HTTP 206; {content_range}; one byte read.")
+          PY
+
+      - name: Build pinned extractor
+        working-directory: payload-extract-rs
+        run: |
+          set -euo pipefail
+          cargo build --release --no-default-features --features http-rustls
+          ./target/release/payload-extract --help
+          git rev-parse HEAD
+
+      - name: Record expected hashes for selected partitions
+        working-directory: payload-extract-rs
+        env:
+          FIRMWARE_URL: https://sysupdxdl.vivo.com.cn/upgrade/oem/files/20261106234024c31f99abf49cf9413b9f09a4f0db4272.zip
+        run: |
+          set -euo pipefail
+          ./target/release/payload-extract list "$FIRMWARE_URL" \
+            -p init_boot,vendor_boot,dtbo,vbmeta,vbmeta_system,vbmeta_vendor \
+            --hash --json \
+            > ../firmware-report/selected-partitions.json
+          cat ../firmware-report/selected-partitions.json
+
+      - name: Extract only boot support partitions with SHA-256 verification
+        working-directory: payload-extract-rs
+        env:
+          FIRMWARE_URL: https://sysupdxdl.vivo.com.cn/upgrade/oem/files/20261106234024c31f99abf49cf9413b9f09a4f0db4272.zip
+        run: |
+          set -euo pipefail
+          ./target/release/payload-extract extract "$FIRMWARE_URL" \
+            -p init_boot,vendor_boot,dtbo,vbmeta,vbmeta_system,vbmeta_vendor \
+            --verify \
+            -j 1 \
+            -c 1 \
+            -o ../extracted-images/ \
+            2>&1 | tee ../firmware-report/extraction.log
+
+      - name: Independently verify extracted support partitions
+        working-directory: payload-extract-rs
+        env:
+          FIRMWARE_URL: https://sysupdxdl.vivo.com.cn/upgrade/oem/files/20261106234024c31f99abf49cf9413b9f09a4f0db4272.zip
+        run: |
+          set -euo pipefail
+          ./target/release/payload-extract verify "$FIRMWARE_URL" \
+            -d ../extracted-images/ \
+            -p init_boot,vendor_boot,dtbo,vbmeta,vbmeta_system,vbmeta_vendor \
+            2>&1 | tee ../firmware-report/verify.log
+
+      - name: Generate SHA-256 inventory and image sizes
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          images=(extracted-images/*.img)
+          if [[ "${#images[@]}" -eq 0 ]]; then
+            echo "::error::No support partition images were extracted."
+            exit 1
+          fi
+          sha256sum "${images[@]}" > firmware-report/images-sha256.txt
+          stat -c '%n %s bytes' "${images[@]}" > firmware-report/images-sizes.txt
+          cat firmware-report/images-sha256.txt
+          cat firmware-report/images-sizes.txt
+
+      - name: Write extraction summary
+        if: always()
+        run: |
+          mkdir -p firmware-report extracted-images
+          {
+            echo "Device: vivo PD2507 / iQOO Z10 Turbo+"
+            echo "Target firmware: PD2507_A_16.1.17.2.W10.V000L1"
+            echo "Source: Vivo CDN URL previously identified for this build"
+            echo "Method: Rust payload_extract_rs over HTTP Range"
+            echo "Selected: init_boot, vendor_boot, dtbo, vbmeta, vbmeta_system, vbmeta_vendor"
+            echo "SHA-256 verification: enabled"
+            echo "Full OTA download fallback: disabled"
+            echo "No flashing, unlocking, or device writes are performed."
+            echo "Extractor commit: f09be1d93f2ee567eb3f98a6c52eb0c7d4d6f806"
+          } > firmware-report/summary.txt
+
+      - name: Upload verified support images and reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pd2507-verified-boot-support-images
+          path: |
+            extracted-images/*.img
+            firmware-report/*
+          if-no-files-found: warn
+          retention-days: 7
