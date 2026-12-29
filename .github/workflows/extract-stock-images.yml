@@ -1,0 +1,268 @@
+name: PD2507 Selective Firmware Partition Extractor
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pd2507-selective-firmware-extract
+  cancel-in-progress: true
+
+jobs:
+  extract-selected-partitions:
+    name: Read Vivo OTA by HTTP Range and extract selected images
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout RootLab repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify Vivo CDN really honours a one-byte Range request
+        env:
+          FIRMWARE_URL: https://sysupdxdl.vivo.com.cn/upgrade/oem/files/20261106234024c31f99abf49cf9413b9f09a4f0db4272.zip
+        run: |
+          python - <<'PY'
+          import os
+          import urllib.request
+
+          url = os.environ["FIRMWARE_URL"]
+          req = urllib.request.Request(
+              url,
+              headers={
+                  "Range": "bytes=0-0",
+                  "Accept-Encoding": "identity",
+                  "User-Agent": "PD2507-RootLab-Range-Preflight/1.0",
+              },
+          )
+          response = urllib.request.urlopen(req, timeout=30)
+          try:
+              status = response.status
+              content_range = response.headers.get("Content-Range", "")
+              if status != 206:
+                  raise SystemExit(
+                      f"STOP: expected HTTP 206 for one-byte range; got HTTP {status}. "
+                      "Response closed without reading the body; full firmware was not downloaded."
+                  )
+              if not content_range.startswith("bytes 0-0/"):
+                  raise SystemExit(f"STOP: unexpected Content-Range: {content_range!r}")
+              body = response.read(2)
+              if len(body) != 1:
+                  raise SystemExit(
+                      f"STOP: expected exactly 1 byte, received {len(body)} bytes."
+                  )
+              print(f"Range preflight passed: HTTP {status}, {content_range}, 1 byte.")
+          finally:
+              response.close()
+          PY
+
+      - name: Checkout reviewed payload extractor at fixed commit
+        uses: actions/checkout@v4
+        with:
+          repository: manojanasuri16/android-payload-dumper
+          ref: 2e3d75059ac15c9cff7d36fb5b6ad7f40700f2fb
+          path: payload-tool
+          persist-credentials: false
+
+      - name: Harden HTTP Range reads to reject full-file responses
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+
+          path = Path("payload-tool/src/payload_dumper/source.py")
+          text = path.read_text(encoding="utf-8")
+
+          old_headers = 'headers={"User-Agent": "android-payload-dumper"},'
+          new_headers = (
+              'headers={"User-Agent": "PD2507-RootLab", '
+              '"Accept-Encoding": "identity"},'
+          )
+          if old_headers not in text:
+              raise SystemExit("Could not find expected HTTP client headers; stopping.")
+          text = text.replace(old_headers, new_headers, 1)
+
+          old_read = '''        r = self._client.get(self._url, headers={"Range": f"bytes={offset}-{end}"})
+          if r.status_code not in (200, 206):
+              raise SourceError(
+                  f"HTTP {r.status_code} fetching bytes={offset}-{end} from {self._url}"
+              )
+          return r.content
+          '''
+          new_read = '''        with self._client.stream(
+              "GET",
+              self._url,
+              headers={"Range": f"bytes={offset}-{end}", "Accept-Encoding": "identity"},
+          ) as r:
+              if r.status_code != 206:
+                  raise SourceError(
+                      f"Refusing non-206 response HTTP {r.status_code} for "
+                      f"bytes={offset}-{end}; full-file fallback is disabled."
+                  )
+              expected_prefix = f"bytes {offset}-{end}/"
+              content_range = r.headers.get("content-range", "")
+              if not content_range.startswith(expected_prefix):
+                  raise SourceError(
+                      f"Unexpected Content-Range {content_range!r}; "
+                      f"expected prefix {expected_prefix!r}"
+                  )
+              chunks = []
+              received = 0
+              for chunk in r.iter_bytes():
+                  received += len(chunk)
+                  if received > length:
+                      raise SourceError(
+                          f"Range response exceeded requested length {length}; aborting."
+                      )
+                  chunks.append(chunk)
+              data = b"".join(chunks)
+              if len(data) != length:
+                  raise SourceError(
+                      f"Short range response: expected {length} bytes, got {len(data)}."
+                  )
+              return data
+          '''
+          if old_read not in text:
+              raise SystemExit("Could not find expected read_at implementation; stopping.")
+          text = text.replace(old_read, new_read, 1)
+          path.write_text(text, encoding="utf-8")
+          print("Patched HTTP reads: only exact HTTP 206 ranges are accepted.")
+          PY
+
+      - name: Install pinned extractor source
+        working-directory: payload-tool
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install .
+          payload-dumper --version
+          git rev-parse HEAD
+
+      - name: Read payload manifest and list partitions (no full OTA download)
+        env:
+          FIRMWARE_URL: https://sysupdxdl.vivo.com.cn/upgrade/oem/files/20261106234024c31f99abf49cf9413b9f09a4f0db4272.zip
+        run: |
+          set -euo pipefail
+          mkdir -p firmware-report extracted-images
+          payload-dumper "$FIRMWARE_URL" --list --json > firmware-report/partitions.json
+          cat firmware-report/partitions.json
+
+      - name: Select only boot-related partitions
+        id: plan
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          report_dir = Path("firmware-report")
+          data = json.loads((report_dir / "partitions.json").read_text())
+          partitions = data.get("partitions", [])
+
+          preferred = [
+              "boot",
+              "init_boot",
+              "vendor_boot",
+              "vendor_kernel_boot",
+              "dtbo",
+              "vbmeta",
+          ]
+          supported = {"REPLACE", "REPLACE_BZ", "REPLACE_XZ", "ZERO", "DISCARD"}
+          by_name = {p.get("name", "").lower(): p for p in partitions}
+          selected = [name for name in preferred if name in by_name]
+
+          lines = [
+              f"Payload minor_version: {data.get('minor_version')}",
+              f"Block size: {data.get('block_size')}",
+              f"Partitions listed: {len(partitions)}",
+              "",
+              "Selected boot-related partitions:",
+          ]
+
+          if "boot" not in by_name:
+              lines.append("STOP: boot partition was not present in the manifest.")
+              can_extract = False
+          else:
+              can_extract = True
+
+          for name in selected:
+              part = by_name[name]
+              types = set(part.get("types", []))
+              size = int(part.get("size", 0))
+              lines.append(
+                  f"- {name}: size={size:,} bytes; operations={part.get('operations')}; "
+                  f"types={', '.join(sorted(types))}"
+              )
+              unsupported = types - supported
+              if unsupported:
+                  can_extract = False
+                  lines.append(
+                      f"  STOP for {name}: unsupported/delta operation types: "
+                      f"{', '.join(sorted(unsupported))}"
+                  )
+
+          if not selected:
+              lines.append("STOP: no requested boot-related partitions were found.")
+              can_extract = False
+
+          (report_dir / "selection.txt").write_text("\n".join(lines) + "\n")
+          print("\n".join(lines))
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write(f"can_extract={'true' if can_extract else 'false'}\n")
+              output.write(f"selected={' '.join(selected)}\n")
+          PY
+
+      - name: Extract only selected partitions over HTTP Range
+        if: steps.plan.outputs.can_extract == 'true'
+        env:
+          FIRMWARE_URL: https://sysupdxdl.vivo.com.cn/upgrade/oem/files/20261106234024c31f99abf49cf9413b9f09a4f0db4272.zip
+          SELECTED_PARTITIONS: ${{ steps.plan.outputs.selected }}
+        run: |
+          set -euo pipefail
+          read -r -a partitions <<< "$SELECTED_PARTITIONS"
+          if [[ "${#partitions[@]}" -eq 0 ]]; then
+            echo "::error::No selected partitions."
+            exit 1
+          fi
+          payload-dumper "$FIRMWARE_URL" \
+            --partitions "${partitions[@]}" \
+            --output extracted-images \
+            --workers 2
+
+      - name: Write image checksums and extraction summary
+        if: always()
+        run: |
+          set -euo pipefail
+          {
+            echo "Firmware: PD2507_A_16.1.17.2.W10.V000L1"
+            echo "Source host: sysupdxdl.vivo.com.cn"
+            echo "Extraction method: HTTP byte ranges"
+            echo "Full firmware ZIP downloaded: no"
+            echo "Extractor: android-payload-dumper at pinned commit 2e3d75059ac15c9cff7d36fb5b6ad7f40700f2fb"
+            echo "Safety patch: non-206 responses are rejected; full-file fallback disabled"
+          } > firmware-report/extraction-summary.txt
+
+          if compgen -G "extracted-images/*.img" > /dev/null; then
+            sha256sum extracted-images/*.img > firmware-report/images-sha256.txt
+            ls -lh extracted-images >> firmware-report/extraction-summary.txt
+          else
+            echo "No partition images extracted. Review partitions.json and selection.txt." \
+              >> firmware-report/extraction-summary.txt
+          fi
+
+      - name: Upload partition images and reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pd2507-selected-stock-images
+          path: |
+            extracted-images/*.img
+            firmware-report/*
+          if-no-files-found: warn
+          retention-days: 7
