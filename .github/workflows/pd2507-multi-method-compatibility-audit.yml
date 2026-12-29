@@ -1,0 +1,475 @@
+name: PD2507 Multi-Method Temporary Root Compatibility Audit
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pd2507-multi-method-audit
+  cancel-in-progress: true
+
+jobs:
+  audit:
+    name: Scan independent temporary-root methods
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Audit public compatibility evidence
+        env:
+          DEVICE_MODEL: V2507A
+          DEVICE_CODE: PD2507
+          DEVICE_NAME: "iQOO Z10 Turbo+"
+          SOC: MT6991
+          FIRMWARE: PD2507_A_16.1.17.2.W10.V000L1
+          KERNEL: 6.6.127-android15-8-g3b723d0e8507-abogki558077879-4k
+          SECURITY_PATCH: "2026-10-01"
+        run: |
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          OUT = Path("multi-method-report")
+          OUT.mkdir(exist_ok=True)
+
+          DEVICE = {
+              "model": os.environ["DEVICE_MODEL"],
+              "device_code": os.environ["DEVICE_CODE"],
+              "name": os.environ["DEVICE_NAME"],
+              "soc": os.environ["SOC"],
+              "firmware": os.environ["FIRMWARE"],
+              "kernel": os.environ["KERNEL"],
+              "security_patch": os.environ["SECURITY_PATCH"],
+          }
+          KERNEL = DEVICE["kernel"]
+          KMI = "android15-6.6"
+
+          HEADERS = {
+              "Accept": "application/vnd.github+json",
+              "User-Agent": "PD2507-Multi-Method-Audit/1.0",
+          }
+
+          def fetch(url, accept=None):
+              headers = dict(HEADERS)
+              if accept:
+                  headers["Accept"] = accept
+              req = urllib.request.Request(url, headers=headers)
+              with urllib.request.urlopen(req, timeout=30) as response:
+                  return response.read()
+
+          def fetch_text(url):
+              return fetch(url).decode("utf-8", errors="replace")
+
+          def fetch_json(url):
+              return json.loads(fetch(url).decode("utf-8"))
+
+          def raw(owner, repo, branch, path):
+              encoded = urllib.parse.quote(path, safe="/")
+              return fetch_text(
+                  f"https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{encoded}"
+              )
+
+          def digest(text):
+              return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+          sources = {}
+          errors = {}
+
+          def get_source(key, fn):
+              try:
+                  value = fn()
+                  sources[key] = value
+                  return value
+              except Exception as exc:
+                  errors[key] = f"{type(exc).__name__}: {exc}"
+                  return None
+
+          # Exact-kernel profile catalog and its device-test discussion.
+          sesame_profiles = get_source(
+              "sesame_profiles",
+              lambda: raw(
+                  "Haoyu-UT", "sesame-root", "document",
+                  "docs/kernel_profiles/BUNDLED_PROFILES.md"
+              )
+          )
+          sesame_readme = get_source(
+              "sesame_readme",
+              lambda: raw("Haoyu-UT", "sesame-root", "document", "README.md")
+          )
+          sesame_issue = get_source(
+              "sesame_issue_93",
+              lambda: fetch_json(
+                  "https://api.github.com/repos/Haoyu-UT/sesame-root/issues/93"
+              )
+          )
+          sesame_comments = get_source(
+              "sesame_issue_93_comments",
+              lambda: fetch_json(
+                  "https://api.github.com/repos/Haoyu-UT/sesame-root/issues/93/comments"
+              )
+          )
+
+          # GhostLock's own exact-kernel support list.
+          ghostlock_support = get_source(
+              "ghostlock_supported_devices",
+              lambda: raw(
+                  "EV-Toolkit", "GhostLock", "main",
+                  "docs/kernel_profiles/SUPPORTED_DEVICES.md"
+              )
+          )
+          ghostlock_mediatek = get_source(
+              "ghostlock_mediatek",
+              lambda: raw(
+                  "alfzki", "ghostlock-app", "main",
+                  "docs/kernel_profiles/MEDIATEK.md"
+              )
+          )
+
+          # The iQOO-specific temporary-root repository.
+          hyb_handoff = get_source(
+              "hybLOVE_handoff",
+              lambda: raw(
+                  "hybLOVE", "iqoo-temp-root", "master",
+                  "README_交接.md"
+              )
+          )
+          hyb_readme = get_source(
+              "hybLOVE_readme",
+              lambda: raw("hybLOVE", "iqoo-temp-root", "master", "README.md")
+          )
+
+          # Independent catalog; this may contain disabled or orphaned entries.
+          rootmyvivo = get_source(
+              "rootmyvivo_catalog",
+              lambda: raw(
+                  "zenyxx-xd", "RootMyVivo-Payloads", "main",
+                  "support/targets-vivo.json"
+              )
+          )
+
+          # Method inventory and vivo-specific field reports.
+          vuln_index = get_source(
+              "temporary_root_vulnerabilities",
+              lambda: raw(
+                  "fynks", "awesome-temporary-root", "main",
+                  "docs/vulnerabilities.md"
+              )
+          )
+          vivo_index = get_source(
+              "temporary_root_vivo_index",
+              lambda: raw(
+                  "fynks", "awesome-temporary-root", "main",
+                  "docs/devices/vivo.md"
+              )
+          )
+          dirtyfrag_vr_releases = get_source(
+              "dirtyfalg_vr_releases",
+              lambda: fetch_json(
+                  "https://api.github.com/repos/DONGDERS/DirtyFalg-vr/releases"
+              )
+          )
+          dirtyfrag_vr_readme = get_source(
+              "dirtyfalg_vr_readme",
+              lambda: raw("DONGDERS", "DirtyFalg-vr", "master", "README.md")
+          )
+
+          def contains(text, value):
+              return bool(text) and value.lower() in text.lower()
+
+          # Sesame: exact profile and evidence level.
+          exact_sesame = contains(sesame_profiles, KERNEL)
+          sesame_line = None
+          if sesame_profiles:
+              sesame_line = next(
+                  (line.strip() for line in sesame_profiles.splitlines()
+                   if KERNEL in line),
+                  None
+              )
+
+          issue_text_parts = []
+          issue_device = ""
+          if sesame_issue:
+              issue_text_parts.append(sesame_issue.get("body") or "")
+              issue_device = (sesame_issue.get("body") or "")
+          for comment in sesame_comments or []:
+              issue_text_parts.append(comment.get("body") or "")
+          issue_text = "\n".join(issue_text_parts)
+
+          same_kernel_field_report = (
+              contains(issue_device, KERNEL)
+              and contains(issue_device, "PD2419")
+          )
+          timer_success_reported = (
+              same_kernel_field_report and contains(issue_text, "timer verdict=0")
+          )
+          uid0_reported = (
+              same_kernel_field_report
+              and (contains(issue_text, "worker uid=0") or contains(issue_text, "uid=0"))
+          )
+          kernelsu_loaded_reported = (
+              same_kernel_field_report and contains(issue_text, "KernelSU: welcome")
+          )
+          vr_reboot_reported = (
+              same_kernel_field_report
+              and (
+                  contains(issue_text, "BUG: scheduling while atomic")
+                  or contains(issue_text, "watchdogd hard reboot")
+              )
+          )
+
+          # GhostLock: exact profile check, not a version-family guess.
+          ghostlock_exact = contains(ghostlock_support, KERNEL)
+          ghostlock_has_pd2507 = contains(ghostlock_support, "PD2507")
+          ghostlock_mediatek_needs_root = (
+              contains(ghostlock_mediatek, "/proc/iomem")
+              and contains(ghostlock_mediatek, "root shell")
+          )
+
+          # hybLOVE: distinguish a README support claim from a public binary.
+          hyb_claims_pd2507 = (
+              contains(hyb_handoff, "pd2507")
+              and contains(hyb_handoff, "preload_z10t.so")
+          )
+          hyb_payload_fingerprint = (
+              "pd2405_mt6991"
+              if contains(hyb_handoff, "pd2405_mt6991")
+              else None
+          )
+          hyb_binary_paths = []
+          if hyb_readme:
+              for line in hyb_readme.splitlines():
+                  if re.search(r"\.(so|apk|zip)\b", line, re.I):
+                      hyb_binary_paths.append(line.strip()[:240])
+
+          # RootMyVivo: read target row if present.
+          rootmyvivo_entry = None
+          if rootmyvivo:
+              try:
+                  data = json.loads(rootmyvivo)
+                  rootmyvivo_entry = next(
+                      (
+                          item for item in data.get("payloads", [])
+                          if item.get("payloadId") == "pd2507-z10tplus"
+                      ),
+                      None
+                  )
+              except Exception as exc:
+                  errors["rootmyvivo_parse"] = str(exc)
+
+          # DirtyFalg-vr: KMI support is not exact-device support.
+          dirtyfrag_kmi_mentioned = (
+              contains(dirtyfrag_vr_readme, KMI)
+              or contains(dirtyfrag_vr_readme, "android15-6.6")
+          )
+          dirtyfrag_mentions_vr = (
+              contains(dirtyfrag_vr_readme, "vr.ko")
+              and contains(dirtyfrag_vr_readme, "__tracepoint_sys_exit")
+          )
+          dirtyfrag_release_versions = []
+          for release in dirtyfrag_vr_releases or []:
+              tag = release.get("tag_name")
+              if tag:
+                  dirtyfrag_release_versions.append(tag)
+
+          # Method families from the curated inventory. These are research
+          # candidates only; the workflow does not generate or run exploits.
+          method_ids = [
+              "CVE-2026-43499",
+              "CVE-2026-98260",
+              "CVE-2026-64560",
+              "CVE-2026-43284",
+              "CVE-2026-99235",
+              "CVE-2026-97935",
+              "CVE-2026-53361",
+              "CVE-2026-99490",
+              "CVE-2026-99491",
+              "CVE-2026-98499",
+              "CVE-2026-143204",
+              "CVE-2026-145930",
+          ]
+          method_mentions = {
+              cve: contains(vuln_index, cve) for cve in method_ids
+          }
+
+          # Upstream stable floors are reference points only. OEM backports
+          # must be checked in the exact kernel image.
+          stable_floors = {
+              "CVE-2026-43284 DirtyFrag": "6.6.138",
+              "CVE-2026-43499 GhostLock": "6.6.140",
+              "CVE-2026-64560 POSIX CPU timer race": "6.6.147",
+              "CVE-2026-98260 POSIX CPU timer UAF": "6.6.158",
+              "CVE-2026-143204 Use-After-Rebirth": "6.6.164",
+          }
+
+          report = {
+              "generated_utc": datetime.now(timezone.utc).isoformat(),
+              "device": DEVICE,
+              "scope": "public metadata and previously published compatibility evidence only",
+              "methods": {
+                  "sesame_infinitycore_timer_98260": {
+                      "exact_kernel_profile_found": exact_sesame,
+                      "profile_line": sesame_line,
+                      "profile_verification_level": (
+                          "QEMU only" if exact_sesame else "no exact profile found"
+                      ),
+                      "same_kernel_field_report_on_other_model": same_kernel_field_report,
+                      "other_model": "vivo X200 Pro mini / PD2419" if same_kernel_field_report else None,
+                      "timer_route_success_reported": timer_success_reported,
+                      "uid0_reported": uid0_reported,
+                      "kernelsu_load_reported": kernelsu_loaded_reported,
+                      "vendor_vr_reboot_reported": vr_reboot_reported,
+                      "assessment": (
+                          "highest-priority research candidate; exact profile is QEMU-checked, "
+                          "and a same-kernel MT6991 field report reached root/KSU but rebooted "
+                          "after a vr.ko/sys_exit issue. Not proven stable on PD2507."
+                          if exact_sesame else "no exact profile found"
+                      ),
+                  },
+                  "ghostlock_cve_2026_43499": {
+                      "exact_kernel_profile_found": ghostlock_exact,
+                      "PD2507_in_supported_list": ghostlock_has_pd2507,
+                      "hybLOVE_claims_pd2507_preload": hyb_claims_pd2507,
+                      "hybLOVE_payload_fingerprint_note": hyb_payload_fingerprint,
+                      "binary_path_mentions_in_readme": hyb_binary_paths,
+                      "mediatek_physical_addresses_need_root": ghostlock_mediatek_needs_root,
+                      "assessment": (
+                          "conflicting evidence: hybLOVE README claims PD2507 support, "
+                          "but no exact GhostLock profile is listed here and its handoff "
+                          "document labels the Z10 payload fingerprint pd2405_mt6991. "
+                          "Do not assume a binary is public or exact-build compatible."
+                      ),
+                  },
+                  "dirtyfrag_cve_2026_43284": {
+                      "android15_6_6_kmi_module_family_mentioned": dirtyfrag_kmi_mentioned,
+                      "vivo_vr_tracepoint_workaround_documented": dirtyfrag_mentions_vr,
+                      "dirtyfalg_vr_release_tags": dirtyfrag_release_versions,
+                      "exact_PD2507_kernel_hardware_test_found": False,
+                      "assessment": (
+                          "secondary candidate only: KMI-level module support and a vivo "
+                          "vr.ko workaround are documented, but neither proves this exact "
+                          "kernel is vulnerable or that the module is safe on PD2507."
+                      ),
+                  },
+                  "other_method_families": {
+                      "mentioned_in_curated_inventory": method_mentions,
+                      "assessment": (
+                          "CVE-2026-64560, tracefs, AF_UNIX, Wacom HID, Use-After-Rebirth "
+                          "and DirtyWrap remain separate research families. No exact "
+                          "PD2507 hardware profile was established by this scan."
+                      ),
+                  },
+              },
+              "upstream_stable_fix_floors_reference_only": stable_floors,
+              "important_limit": (
+                  "Kernel version floors do not prove vulnerability or patch state. "
+                  "OEMs can backport fixes independently. Exact image and vendor-module "
+                  "analysis is required."
+              ),
+              "source_hashes": {
+                  key: digest(value if isinstance(value, str) else json.dumps(value, sort_keys=True))
+                  for key, value in sources.items()
+              },
+              "source_errors": errors,
+              "safety": {
+                  "apk_downloaded": False,
+                  "payload_downloaded": False,
+                  "exploit_executed": False,
+                  "phone_accessed": False,
+                  "partitions_modified": False,
+              },
+          }
+
+          (OUT / "multi-method-report.json").write_text(
+              json.dumps(report, indent=2, ensure_ascii=False) + "\n",
+              encoding="utf-8",
+          )
+
+          lines = [
+              "# PD2507 Multi-Method Temporary Root Audit",
+              "",
+              f"- Device: {DEVICE['name']} / {DEVICE['device_code']} / {DEVICE['soc']}",
+              f"- Firmware: `{DEVICE['firmware']}`",
+              f"- Kernel: `{KERNEL}`",
+              f"- Android security patch: `{DEVICE['security_patch']}`",
+              "",
+              "## Findings",
+              "",
+              "### 1. Sesame / InfinityCore Timer / CVE-2026-98260",
+              f"- Exact kernel profile: **{'YES' if exact_sesame else 'NO'}**",
+              f"- Profile verification: **{'QEMU only' if exact_sesame else 'not found'}**",
+              f"- Same-kernel field report on PD2419: **{'YES' if same_kernel_field_report else 'NO'}**",
+              f"- Timer success reported: **{'YES' if timer_success_reported else 'NO'}**",
+              f"- UID 0 reported: **{'YES' if uid0_reported else 'NO'}**",
+              f"- KernelSU load reported: **{'YES' if kernelsu_loaded_reported else 'NO'}**",
+              f"- Later vr.ko reboot reported: **{'YES' if vr_reboot_reported else 'NO'}**",
+              "",
+              "Assessment: strongest current research candidate, but not a stable PD2507 hardware result.",
+              "",
+              "### 2. GhostLock / CVE-2026-43499",
+              f"- Exact GhostLock profile: **{'YES' if ghostlock_exact else 'NO'}**",
+              f"- hybLOVE README claims PD2507: **{'YES' if hyb_claims_pd2507 else 'NO'}**",
+              f"- Payload fingerprint note: `{hyb_payload_fingerprint or 'not found'}`",
+              f"- MediaTek physical-address/root prerequisite documented: **{'YES' if ghostlock_mediatek_needs_root else 'NO'}**",
+              "",
+              "Assessment: conflicting public claims; exact payload provenance and exact-kernel compatibility remain unverified.",
+              "",
+              "### 3. DirtyFrag / DirtyFalg-vr / CVE-2026-43284",
+              f"- android15-6.6 KMI mentioned: **{'YES' if dirtyfrag_kmi_mentioned else 'NO'}**",
+              f"- vivo vr.ko tracepoint workaround documented: **{'YES' if dirtyfrag_mentions_vr else 'NO'}**",
+              f"- Exact PD2507 hardware test found by this scan: **NO**",
+              "",
+              "Assessment: secondary candidate only; KMI support is not exact-build proof.",
+              "",
+              "### 4. Other independent method families",
+              "",
+              "| Method | Mentioned in research index |",
+              "|---|---|",
+          ]
+          for cve, found in method_mentions.items():
+              lines.append(f"| {cve} | {'Yes' if found else 'No'} |")
+          lines += [
+              "",
+              "No exact PD2507 hardware profile was established for these other families by this scan.",
+              "",
+              "## Safety",
+              "",
+              "- No APK or payload downloaded.",
+              "- No exploit executed.",
+              "- No phone connection or partition modification.",
+              "- Upstream fixed-version floors are reference hints only; OEM backports must be checked.",
+              "",
+              "## Source retrieval errors",
+              "",
+          ]
+          if errors:
+              for key, value in errors.items():
+                  lines.append(f"- `{key}`: {value}")
+          else:
+              lines.append("- None")
+          (OUT / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+          print("\n".join(lines))
+          PY
+
+      - name: Upload audit report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pd2507-multi-method-compatibility-report
+          path: multi-method-report/*
+          if-no-files-found: warn
+          retention-days: 14
