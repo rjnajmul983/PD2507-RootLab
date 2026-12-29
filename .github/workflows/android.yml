@@ -1,0 +1,171 @@
+name: PD2507 RootLab - Build and Emulator Test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rootlab-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-debug-apk:
+    name: Build APK and run lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install Android 36 SDK packages
+        run: |
+          sdkmanager --install "platforms;android-36" "build-tools;36.0.0"
+
+      - name: Set up Gradle 9.5.0
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '9.5.0'
+
+      - name: Verify and extract uploaded source ZIP
+        id: extract
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="PD2507_RootLab_v0.1_phone_ready.zip"
+
+          if [[ ! -f "$archive" ]]; then
+            echo "::error::Missing $archive in the repository root."
+            echo "Upload the complete source ZIP to the repository root."
+            exit 1
+          fi
+
+          echo "Source ZIP SHA-256:"
+          sha256sum "$archive"
+
+          mkdir -p extracted
+          unzip -q "$archive" -d extracted
+
+          settings_file="$(find extracted -type f -name settings.gradle.kts -print -quit)"
+          if [[ -z "$settings_file" ]]; then
+            echo "::error::settings.gradle.kts was not found inside the source ZIP."
+            exit 1
+          fi
+
+          project_dir="$(dirname "$settings_file")"
+          echo "project_dir=$project_dir" >> "$GITHUB_OUTPUT"
+          echo "Extracted project: $project_dir"
+
+      - name: Print build tool versions
+        run: |
+          java -version
+          gradle --version
+          sdkmanager --list_installed | grep -E 'platforms;android-36|build-tools;36.0.0' || true
+
+      - name: Compile debug APK and run lint
+        working-directory: ${{ steps.extract.outputs.project_dir }}
+        run: |
+          gradle --no-daemon --stacktrace :app:assembleDebug :app:lintDebug
+
+      - name: Prepare APK, checksum, and build metadata
+        if: success()
+        working-directory: ${{ steps.extract.outputs.project_dir }}
+        run: |
+          set -euo pipefail
+          mkdir -p ci-output
+          cp app/build/outputs/apk/debug/app-debug.apk ci-output/
+          sha256sum ci-output/app-debug.apk > ci-output/app-debug.apk.sha256
+          {
+            echo "Repository: $GITHUB_REPOSITORY"
+            echo "Commit: $GITHUB_SHA"
+            echo "Run ID: $GITHUB_RUN_ID"
+            echo "Build: debug"
+            echo "Project: PD2507 RootLab v0.1"
+            echo "Scope: read-only device analyzer; no root exploit included"
+          } > ci-output/build-info.txt
+
+      - name: Upload debug APK and checksum
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pd2507-rootlab-debug-apk
+          path: |
+            ${{ steps.extract.outputs.project_dir }}/ci-output/app-debug.apk
+            ${{ steps.extract.outputs.project_dir }}/ci-output/app-debug.apk.sha256
+            ${{ steps.extract.outputs.project_dir }}/ci-output/build-info.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload build reports if compilation fails
+        if: failure() && steps.extract.outputs.project_dir != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: pd2507-rootlab-build-reports
+          path: |
+            ${{ steps.extract.outputs.project_dir }}/app/build/reports/
+            ${{ steps.extract.outputs.project_dir }}/app/build/outputs/logs/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  emulator-smoke-test:
+    name: Android 16 emulator app smoke test
+    runs-on: ubuntu-latest
+    needs: build-debug-apk
+    timeout-minutes: 35
+
+    steps:
+      - name: Download debug APK
+        uses: actions/download-artifact@v4
+        with:
+          name: pd2507-rootlab-debug-apk
+          path: app-artifact
+
+      - name: Install and launch app in Android 16 emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 36
+          target: google_apis
+          arch: x86_64
+          profile: pixel_2
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          script: |
+            set -e
+            trap 'adb logcat -d > emulator-logcat.txt 2>/dev/null || true' EXIT
+            adb install -r app-artifact/app-debug.apk
+            adb logcat -c
+            adb shell am force-stop com.rootlab.pd2507
+            adb shell am start -W -n com.rootlab.pd2507/.MainActivity
+            sleep 5
+            if adb logcat -d -s AndroidRuntime:E | grep -q "FATAL EXCEPTION"; then
+              echo "Fatal Android runtime exception detected."
+              exit 1
+            fi
+            app_pid="$(adb shell pidof com.rootlab.pd2507 | tr -d '\r')"
+            if [[ -z "$app_pid" ]]; then
+              echo "App process is not running after launch."
+              exit 1
+            fi
+            echo "Smoke test passed. App process: $app_pid"
+
+      - name: Upload emulator log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pd2507-rootlab-emulator-log
+          path: emulator-logcat.txt
+          if-no-files-found: ignore
+          retention-days: 7
