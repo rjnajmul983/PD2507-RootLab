@@ -1,0 +1,244 @@
+name: PD2507 Remote Firmware Inspector
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pd2507-remote-firmware-inspector
+  cancel-in-progress: true
+
+jobs:
+  inspect-remote-ota:
+    name: Inspect Vivo OTA ZIP using HTTP byte ranges
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Inspect remote ZIP and selectively extract direct image entries
+        id: inspect
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p firmware-report extracted-images
+
+          cat > inspect_remote_zip.py <<'PY'
+          import hashlib
+          import io
+          import os
+          import re
+          import sys
+          import urllib.error
+          import urllib.request
+          import zipfile
+          from pathlib import PurePosixPath
+
+          URL = (
+              "https://sysupdxdl.vivo.com.cn/upgrade/oem/files/"
+              "20261106234024c31f99abf49cf9413b9f09a4f0db4272.zip"
+          )
+          CACHE_SIZE = 1024 * 1024
+          MAX_EXTRACT_TOTAL = 1024 * 1024 * 1024  # 1 GiB safety ceiling
+          WANT = {"boot.img", "init_boot.img", "vendor_boot.img",
+                  "vbmeta.img", "dtbo.img"}
+
+          def request_range(url, start, end):
+              req = urllib.request.Request(
+                  url,
+                  headers={
+                      "Range": f"bytes={start}-{end}",
+                      "Accept-Encoding": "identity",
+                      "User-Agent": "PD2507-Remote-Firmware-Inspector/1.0",
+                  },
+                  method="GET",
+              )
+              try:
+                  response = urllib.request.urlopen(req, timeout=40)
+              except Exception as exc:
+                  raise RuntimeError(f"HTTP Range request failed: {exc}") from exc
+
+              status = getattr(response, "status", response.getcode())
+              content_range = response.headers.get("Content-Range", "")
+              data = response.read()
+              final_url = response.geturl()
+
+              if status != 206:
+                  raise RuntimeError(
+                      f"Server did not honor byte ranges (HTTP {status}). "
+                      "Stopped without downloading the full firmware."
+                  )
+
+              match = re.fullmatch(r"bytes\s+(\d+)-(\d+)/(\d+)", content_range.strip())
+              if not match:
+                  raise RuntimeError(f"Unexpected Content-Range header: {content_range!r}")
+
+              got_start, got_end, total = map(int, match.groups())
+              if got_start != start or got_end != start + len(data) - 1:
+                  raise RuntimeError(
+                      f"Range mismatch: requested {start}-{end}, "
+                      f"received {content_range}, bytes={len(data)}"
+                  )
+              return data, total, final_url
+
+          class RemoteRangeFile(io.RawIOBase):
+              def __init__(self, url):
+                  super().__init__()
+                  self.url = url
+                  self.pos = 0
+                  self.cache_start = -1
+                  self.cache = b""
+                  probe, self.size, self.url = request_range(url, 0, 0)
+                  if len(probe) != 1:
+                      raise RuntimeError("Range probe returned an unexpected byte count.")
+              def readable(self):
+                  return True
+              def seekable(self):
+                  return True
+              def tell(self):
+                  return self.pos
+              def seek(self, offset, whence=io.SEEK_SET):
+                  if whence == io.SEEK_SET:
+                      new_pos = offset
+                  elif whence == io.SEEK_CUR:
+                      new_pos = self.pos + offset
+                  elif whence == io.SEEK_END:
+                      new_pos = self.size + offset
+                  else:
+                      raise ValueError("Invalid whence")
+                  if new_pos < 0:
+                      raise ValueError("Negative seek")
+                  self.pos = new_pos
+                  return self.pos
+              def readinto(self, b):
+                  data = self.read(len(b))
+                  n = len(data)
+                  b[:n] = data
+                  return n
+              def read(self, n=-1):
+                  if self.pos >= self.size:
+                      return b""
+                  if n is None or n < 0:
+                      n = self.size - self.pos
+                  n = min(n, self.size - self.pos)
+                  out = bytearray()
+                  while n > 0:
+                      if not (self.cache_start <= self.pos <
+                              self.cache_start + len(self.cache)):
+                          block_start = (self.pos // CACHE_SIZE) * CACHE_SIZE
+                          block_end = min(block_start + CACHE_SIZE - 1, self.size - 1)
+                          self.cache, _, _ = request_range(
+                              self.url, block_start, block_end
+                          )
+                          self.cache_start = block_start
+                      offset = self.pos - self.cache_start
+                      take = min(n, len(self.cache) - offset)
+                      if take <= 0:
+                          raise RuntimeError("Could not fill requested range read.")
+                      out.extend(self.cache[offset:offset + take])
+                      self.pos += take
+                      n -= take
+                  return bytes(out)
+
+          report = []
+          report.append("PD2507 Remote Firmware Inspection")
+          report.append("Firmware: PD2507_A_16.1.17.2.W10.V000L1")
+          report.append("Method: HTTP byte-range ZIP inspection")
+          report.append("Full firmware download: NOT requested")
+          report.append("")
+
+          try:
+              remote = RemoteRangeFile(URL)
+              report.append(f"Final URL host: {urllib.request.urlparse(remote.url).netloc if hasattr(urllib.request, 'urlparse') else remote.url.split('/')[2]}")
+              report.append(f"Remote archive size: {remote.size:,} bytes ({remote.size / (1024**3):.2f} GiB)")
+              report.append("HTTP Range: supported (server returned HTTP 206)")
+              report.append("")
+
+              with zipfile.ZipFile(remote, "r") as zf:
+                  infos = zf.infolist()
+                  report.append(f"ZIP entries: {len(infos)}")
+                  report.append("Relevant archive entries:")
+                  relevant = []
+                  for info in infos:
+                      name = info.filename
+                      base = PurePosixPath(name).name.lower()
+                      if (base in WANT or "payload.bin" in base or
+                          base in {"payload_properties.txt", "android-info.txt"}):
+                          relevant.append(info)
+                          report.append(
+                              f"- {name} | uncompressed={info.file_size:,} "
+                              f"| compressed={info.compress_size:,} "
+                              f"| method={info.compress_type}"
+                          )
+                  if not relevant:
+                      report.append("- No direct boot/init_boot/vendor_boot/vbmeta/dtbo or payload.bin entry found.")
+
+                  direct = [
+                      info for info in relevant
+                      if PurePosixPath(info.filename).name.lower() in WANT
+                  ]
+                  total_to_extract = sum(i.file_size for i in direct)
+                  if total_to_extract > MAX_EXTRACT_TOTAL:
+                      raise RuntimeError(
+                          f"Selected direct image entries total {total_to_extract:,} "
+                          "bytes, above the 1 GiB safety ceiling."
+                      )
+
+                  extracted = []
+                  for info in direct:
+                      safe_name = PurePosixPath(info.filename).name
+                      out_path = os.path.join("extracted-images", safe_name)
+                      digest = hashlib.sha256()
+                      written = 0
+                      with zf.open(info, "r") as src, open(out_path, "wb") as dst:
+                          while True:
+                              chunk = src.read(1024 * 1024)
+                              if not chunk:
+                                  break
+                              dst.write(chunk)
+                              digest.update(chunk)
+                              written += len(chunk)
+                      extracted.append((safe_name, written, digest.hexdigest()))
+                  report.append("")
+                  report.append("Direct image extraction:")
+                  if extracted:
+                      for name, size, sha in extracted:
+                          report.append(f"- EXTRACTED {name}: {size:,} bytes SHA256={sha}")
+                  else:
+                      report.append("- No direct partition image extracted.")
+                      if any("payload.bin" in i.filename.lower() for i in relevant):
+                          report.append("PAYLOAD_PRESENT: payload.bin is nested in the ZIP.")
+                          report.append("A payload-aware range extraction stage is required next.")
+                      else:
+                          report.append("The archive may use a vendor-specific format; inspect its entry list before proceeding.")
+          except Exception as exc:
+              report.append("")
+              report.append("INSPECTION STATUS: FAILED / NOT COMPLETED")
+              report.append(str(exc))
+              report.append("No fallback full-file download was attempted.")
+              with open("firmware-report/inspection.txt", "w", encoding="utf-8") as f:
+                  f.write("\n".join(report) + "\n")
+              print("\n".join(report))
+              sys.exit(1)
+
+          with open("firmware-report/inspection.txt", "w", encoding="utf-8") as f:
+              f.write("\n".join(report) + "\n")
+          print("\n".join(report))
+          PY
+
+          python inspect_remote_zip.py
+
+      - name: Upload inspection report and extracted images
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pd2507-firmware-inspection
+          path: |
+            firmware-report/inspection.txt
+            extracted-images/*
+          if-no-files-found: warn
+          retention-days: 7
